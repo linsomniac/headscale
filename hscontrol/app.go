@@ -430,6 +430,25 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// noStoreHeaders marks a response as non-cacheable with Cache-Control:
+// no-store (and the legacy Pragma: no-cache). It guards the interactive
+// browser auth flow, whose responses either carry a one-time OAuth
+// authorization code (the /oidc/callback URL) or render single-use, stateful
+// interstitials such as the registration confirmation page. If the browser is
+// allowed to cache or speculatively replay these, the callback is hit a second
+// time, the already-spent authorization code is rejected by the IdP with
+// invalid_grant, and the styled error page renders over the confirmation page
+// so login never completes. RFC 6749 §5.1 requires no-store on
+// authorization-code responses for exactly this reason.
+func noStoreHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("Pragma", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // serveHumaMux dispatches to a Huma mux mounted under the outer chi router.
 // Huma registers operations at absolute paths (/api/v1/...), so chi's route
 // context must be cleared for the inner mux to re-match against the original URL.
@@ -471,13 +490,22 @@ func (h *Headscale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 	r.Get("/health", h.HealthHandler)
 	r.Get("/version", h.VersionHandler)
 	r.Get("/key", h.KeyHandler)
-	r.Get("/register/{auth_id}", h.authProvider.RegisterHandler)
-	r.Get("/auth/{auth_id}", h.authProvider.AuthHandler)
+	// Interactive browser auth flow (OIDC login and node-registration
+	// confirmation). These responses carry or follow a one-time OAuth
+	// authorization code and render single-use interstitials, so they are
+	// served no-store to stop the browser caching or speculatively replaying
+	// the /oidc/callback GET, which would reuse the spent code and fail login.
+	r.Group(func(r chi.Router) {
+		r.Use(noStoreHeaders)
 
-	if provider, ok := h.authProvider.(*AuthProviderOIDC); ok {
-		r.Get("/oidc/callback", provider.OIDCCallbackHandler)
-		r.Post("/register/confirm/{auth_id}", provider.RegisterConfirmHandler)
-	}
+		r.Get("/register/{auth_id}", h.authProvider.RegisterHandler)
+		r.Get("/auth/{auth_id}", h.authProvider.AuthHandler)
+
+		if provider, ok := h.authProvider.(*AuthProviderOIDC); ok {
+			r.Get("/oidc/callback", provider.OIDCCallbackHandler)
+			r.Post("/register/confirm/{auth_id}", provider.RegisterConfirmHandler)
+		}
+	})
 
 	r.Get("/apple", h.AppleConfigMessage)
 	r.Get("/apple/{platform}", h.ApplePlatformConfig)

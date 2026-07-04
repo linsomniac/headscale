@@ -223,6 +223,21 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 	writer http.ResponseWriter,
 	req *http.Request,
 ) {
+	// A genuine OIDC callback is always a top-level redirect from the identity
+	// provider — a cross-site navigation (or same-site for a self-hosted IdP),
+	// never same-origin. A same-origin request to /oidc/callback is therefore a
+	// spurious reload of one of our own pages that landed back on this URL
+	// (e.g. an extension such as Adblock Plus calling window.location.reload()).
+	// Reprocessing it would re-run the single-use code exchange against an
+	// already-spent code and paint an error over the confirmation page, so we
+	// answer 204 No Content and the browser keeps the page it is on.
+	if req.Header.Get("Sec-Fetch-Site") == "same-origin" {
+		log.Debug().Caller().Msg("ignoring same-origin request to /oidc/callback (spurious reload)")
+		writer.WriteHeader(http.StatusNoContent)
+
+		return
+	}
+
 	code, state, err := extractCodeAndStateParamFromRequest(req)
 	if err != nil {
 		httpUserError(writer, err)
@@ -343,13 +358,13 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 		return
 	}
 
-	// If this is a registration flow, render the confirmation
+	// If this is a registration flow, redirect to the confirmation
 	// interstitial instead of finalising the registration immediately.
 	// Without an explicit user click, a single GET to
 	// /register/{auth_id} could silently complete a registration when
 	// the IdP allows silent SSO.
 	if authInfo.Registration {
-		a.renderRegistrationConfirmInterstitial(writer, req, authInfo.AuthID, user, nodeExpiry)
+		a.beginRegistrationConfirmation(writer, req, authInfo.AuthID, user, nodeExpiry)
 
 		return
 	}
@@ -686,15 +701,30 @@ func setRegisterConfirmCookie(
 		MaxAge:   maxAge,
 		Secure:   secure || req.TLS != nil,
 		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
+		// Lax, not Strict: this cookie is set on the /oidc/callback response and
+		// must survive the top-level redirect to /register/confirm/{auth_id}.
+		// That navigation is part of a redirect chain that began cross-site at
+		// the IdP, where a Strict cookie can be withheld; Lax is always sent on
+		// top-level GET navigations. CSRF is still enforced by the double-submit
+		// token check in the POST handler.
+		SameSite: http.SameSiteLaxMode,
 	})
 }
 
-// renderRegistrationConfirmInterstitial captures the resolved OIDC
-// identity and node expiry into the cached [types.AuthRequest], sets the CSRF
-// cookie, and renders the confirmation page that the user must
-// explicitly submit before the registration is finalised.
-func (a *AuthProviderOIDC) renderRegistrationConfirmInterstitial(
+// beginRegistrationConfirmation captures the resolved OIDC identity and node
+// expiry into the cached [types.AuthRequest], sets the CSRF cookie, and
+// redirects the browser to the confirmation page.
+//
+// The interstitial is deliberately served from its own reloadable GET URL
+// (/register/confirm/{auth_id}, see [AuthProviderOIDC.RegisterConfirmGetHandler])
+// rather than inline on the /oidc/callback response. The callback URL carries
+// the single-use OAuth authorization code, so if the interstitial lived there a
+// browser or extension reloading the just-loaded page (e.g. Adblock Plus calls
+// window.location.reload()) would re-hit the callback, re-attempt the spent
+// code exchange, and paint an error over the confirmation page. Redirecting to a
+// plain GET URL keeps the code exchange strictly one-shot and the confirmation
+// page safe to reload.
+func (a *AuthProviderOIDC) beginRegistrationConfirmation(
 	writer http.ResponseWriter,
 	req *http.Request,
 	authID types.AuthID,
@@ -728,12 +758,82 @@ func (a *AuthProviderOIDC) renderRegistrationConfirmInterstitial(
 
 	setRegisterConfirmCookie(writer, req, authID, csrf, int(authCacheExpiration.Seconds()), a.cookiesSecure())
 
+	// 303 See Other so the browser issues a fresh GET for the confirmation
+	// page. The one-time-code-bearing callback URL is left behind as a
+	// transient redirect, never a page the browser (or an extension) can reload.
+	http.Redirect(writer, req, "/register/confirm/"+authID.String(), http.StatusSeeOther)
+}
+
+// RegisterConfirmGetHandler renders the OIDC registration confirmation
+// interstitial. It is reached via the redirect that
+// [AuthProviderOIDC.beginRegistrationConfirmation] issues from the OIDC
+// callback, and it is safe to reload: it only reads the pending confirmation
+// captured on the cached [types.AuthRequest] and never performs the one-time
+// code exchange, so a browser or extension reloading this page simply
+// re-renders it.
+//
+// Listens in GET /register/confirm/:auth_id.
+func (a *AuthProviderOIDC) RegisterConfirmGetHandler(
+	writer http.ResponseWriter,
+	req *http.Request,
+) {
+	authID, err := authIDFromRequest(req)
+	if err != nil {
+		httpUserError(writer, err)
+
+		return
+	}
+
+	authReq, ok := a.h.state.GetAuthCacheEntry(authID)
+	if !ok {
+		httpUserError(writer, NewHTTPError(http.StatusGone, "registration session expired", nil))
+
+		return
+	}
+
+	pending := authReq.PendingConfirmation()
+	if pending == nil {
+		httpUserError(writer, NewHTTPError(http.StatusForbidden, "registration not OIDC-authorized", nil))
+
+		return
+	}
+
+	// Bind the page to the browser that completed the OIDC flow: the confirm
+	// cookie set by the callback must match the pending CSRF token. This keeps
+	// the device details from being shown to anyone who merely learns the
+	// (high-entropy) auth_id URL.
+	cookie, err := req.Cookie(registerConfirmCSRFCookie)
+	if err != nil {
+		httpUserError(writer, NewHTTPError(http.StatusForbidden, "missing csrf cookie", err))
+
+		return
+	}
+
+	if cookie.Value != pending.CSRF {
+		httpUserError(writer, NewHTTPError(http.StatusForbidden, "csrf token mismatch", nil))
+
+		return
+	}
+
+	if !authReq.IsRegistration() {
+		httpUserError(writer, NewHTTPError(http.StatusBadRequest, "auth session is not for node registration", nil))
+
+		return
+	}
+
+	user, err := a.h.state.GetUserByID(types.UserID(pending.UserID))
+	if err != nil {
+		httpUserError(writer, fmt.Errorf("looking up user: %w", err))
+
+		return
+	}
+
 	regData := authReq.RegistrationData()
 
 	info := templates.RegisterConfirmInfo{
 		FormAction:    "/register/confirm/" + authID.String(),
 		CSRFTokenName: registerConfirmCSRFCookie,
-		CSRFToken:     csrf,
+		CSRFToken:     pending.CSRF,
 		User:          user.Display(),
 		Hostname:      regData.Hostname,
 		MachineKey:    regData.MachineKey.ShortString(),

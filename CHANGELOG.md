@@ -44,6 +44,7 @@ keys remain all-access.
 
 - Expiring or deleting a non-existent pre-auth key now returns an error instead of silently succeeding [#3324](https://github.com/juanfont/headscale/pull/3324)
 - Improve systemd service file hardening [#3341](https://github.com/juanfont/headscale/pull/3341)
+- Serve the interactive OIDC login flow with `Cache-Control: no-store` so browsers no longer replay `/oidc/callback` from cache, which reused the spent authorization code and failed login with a `Forbidden` page [#XXXX](https://github.com/juanfont/headscale/pull/XXXX)
 
 ## 0.29.2 (2026-07-01)
 

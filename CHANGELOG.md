@@ -44,6 +44,7 @@ keys remain all-access.
 
 - Expiring or deleting a non-existent pre-auth key now returns an error instead of silently succeeding [#3324](https://github.com/juanfont/headscale/pull/3324)
 - Improve systemd service file hardening [#3341](https://github.com/juanfont/headscale/pull/3341)
+- Serve the OIDC registration confirmation page from a dedicated, reloadable `/register/confirm/{id}` URL instead of inline on the `/oidc/callback` response, so a browser or extension reloading the page (e.g. Adblock Plus's auto-reload) no longer re-hits the spent authorization code and fails interactive login with a `Forbidden` page [#XXXX](https://github.com/juanfont/headscale/pull/XXXX)
 
 ## 0.29.2 (2026-07-01)
 
